@@ -15,6 +15,7 @@ from pathlib import Path
 import io
 import tempfile
 import os
+import requests
 
 
 # =========================
@@ -128,10 +129,26 @@ def load_tdump_files(file_contents_list: list) -> pd.DataFrame:
 
 @st.cache_data
 def load_parquet(path: str) -> pd.DataFrame:
-    p = Path(path)
-    if not p.exists():
-        return pd.DataFrame()
-    return pd.read_parquet(p)
+    """Load parquet from local path or URL."""
+    if path.startswith("http"):
+        try:
+            response = requests.get(path, timeout=60)
+            with tempfile.NamedTemporaryFile(
+                delete=False, suffix=".parquet", mode="wb"
+            ) as tmp:
+                tmp.write(response.content)
+                tmp_path = tmp.name
+            df = pd.read_parquet(tmp_path)
+            os.unlink(tmp_path)
+            return df
+        except Exception as e:
+            st.error(f"Could not load from URL: {e}")
+            return pd.DataFrame()
+    else:
+        p = Path(path)
+        if not p.exists():
+            return pd.DataFrame()
+        return pd.read_parquet(p)
 
 
 @st.cache_data
@@ -155,8 +172,6 @@ def compute_mean_paths(df: pd.DataFrame, n_bins: int) -> list:
     """
     Bin trajectories by mean altitude into n_bins bins.
     For each bin compute the mean lat/lon/alt at each age_hr step.
-    Returns list of dicts:
-        {bin_label, bin_mean_alt, mean_path_df}
     """
     traj_means = (
         df.groupby(["run_date", "traj_num"])["traj_alt"]
@@ -230,10 +245,6 @@ def render_trajectory_map(mean_paths_data: tuple,
                            mean_rec_lon: float,
                            date_label: str,
                            cmap_name: str = "jet") -> bytes:
-    """
-    Render HYSPLIT-style mean trajectory paths + altitude panel.
-    mean_paths_data is a tuple of dicts (hashable for cache).
-    """
     FONT = 14
 
     proj = ccrs.PlateCarree()
@@ -265,7 +276,6 @@ def render_trajectory_map(mean_paths_data: tuple,
     gl.xlabel_style = {"size": FONT - 2}
     gl.ylabel_style = {"size": FONT - 2}
 
-    # Color setup
     all_alts = [d["bin_mean_alt"] for d in mean_paths_data]
     alt_min  = min(all_alts)
     alt_max  = max(all_alts)
@@ -273,11 +283,10 @@ def render_trajectory_map(mean_paths_data: tuple,
     norm     = mcolors.Normalize(vmin=alt_min, vmax=alt_max)
 
     for d in mean_paths_data:
-        path   = d["path"]
-        color  = cmap(norm(d["bin_mean_alt"]))
-        label  = f"{d['bin_label']} (n={d['n_trajs']})"
+        path  = d["path"]
+        color = cmap(norm(d["bin_mean_alt"]))
+        label = f"{d['bin_label']} (n={d['n_trajs']})"
 
-        # Map line
         ax_map.plot(
             path["mean_lon"].values,
             path["mean_lat"].values,
@@ -288,7 +297,6 @@ def render_trajectory_map(mean_paths_data: tuple,
             label=label
         )
 
-        # Altitude profile
         ax_alt.plot(
             path["age_hr"].values,
             path["mean_alt"].values,
@@ -297,7 +305,6 @@ def render_trajectory_map(mean_paths_data: tuple,
             label=label
         )
 
-    # Receptor star
     ax_map.scatter(
         mean_rec_lon, mean_rec_lat,
         s=250, color="black", marker="*",
@@ -309,16 +316,12 @@ def render_trajectory_map(mean_paths_data: tuple,
         fontsize=FONT + 2, fontweight="bold", pad=8
     )
 
-    # Colorbar
     sm = cm.ScalarMappable(cmap=cmap, norm=norm)
     sm.set_array([])
-    cbar = fig.colorbar(
-        sm, ax=ax_map, pad=0.02, fraction=0.025, shrink=0.85
-    )
+    cbar = fig.colorbar(sm, ax=ax_map, pad=0.02, fraction=0.025, shrink=0.85)
     cbar.set_label("Mean altitude (m AGL)", fontsize=FONT)
     cbar.ax.tick_params(labelsize=FONT - 2)
 
-    # Altitude panel
     ax_alt.set_xlabel("Trajectory age (hours)", fontsize=FONT)
     ax_alt.set_ylabel("Altitude (m AGL)",       fontsize=FONT)
     ax_alt.tick_params(labelsize=FONT - 2)
@@ -526,7 +529,6 @@ def assign_season(month: int) -> str:
 
 
 def haversine_km(lat1, lon1, lat2, lon2):
-    """Distance in km between two lat/lon points."""
     R = 6371.0
     dlat = np.radians(lat2 - lat1)
     dlon = np.radians(lon2 - lon1)
@@ -551,19 +553,20 @@ df = pd.DataFrame()
 if data_source == "Parquet file":
     parquet_input_mode = st.sidebar.radio(
         "Load parquet by",
-        ["File path", "Upload file"],
+        ["File path / URL", "Upload file"],
         index=0
     )
 
-    if parquet_input_mode == "File path":
+    if parquet_input_mode == "File path / URL":
         parquet_path = st.sidebar.text_input(
-            "Parquet file path",
-            value=r"C:/Users/taiwoajayi/OneDrive - University of Arizona/ACTIVATE_PROJ_NEW/hysplit_slim.parquet"
+            "Parquet file path or URL",
+            value="https://huggingface.co/datasets/AyomiT1st/hysplit-activate-trajectories/resolve/main/hysplit_slim.parquet"
         )
         if parquet_path:
-            df = load_parquet(parquet_path)
+            with st.spinner("Loading parquet..."):
+                df = load_parquet(parquet_path)
             if df.empty:
-                st.error("No data loaded. Check the file path above.")
+                st.error("No data loaded. Check the file path or URL above.")
                 st.stop()
 
     else:
@@ -635,7 +638,7 @@ if use_custom_receptor:
         value=50.0, step=10.0
     )
     st.sidebar.caption(
-        f"Filtering trajectories that started within "
+        f"Filtering trajectories within "
         f"{custom_radius_km:.0f} km of "
         f"{custom_lat:.2f}°N, {custom_lon:.2f}°E"
     )
@@ -729,8 +732,7 @@ if use_custom_receptor and custom_lat is not None:
         df_filt = df_filt.merge(traj_keys, on=["run_date", "traj_num"])
         if df_filt.empty:
             st.warning(
-                f"No trajectories found within {custom_radius_km:.0f} km "
-                f"of {custom_lat:.2f}°N, {custom_lon:.2f}°W. "
+                f"No trajectories found within {custom_radius_km:.0f} km. "
                 f"Try increasing the radius."
             )
 
@@ -820,7 +822,6 @@ with tab0:
             else:
                 date_label = f"{date_range[0]} to {date_range[1]}"
 
-            # Convert to tuple for caching
             mean_paths_tuple = tuple(
                 {
                     "bin":          d["bin"],
@@ -854,8 +855,8 @@ with tab0:
             summary_rows = []
             for d in mean_paths:
                 summary_rows.append({
-                    "Altitude bin":       d["bin_label"],
-                    "Mean altitude (m)":  f"{d['bin_mean_alt']:.0f}",
+                    "Altitude bin":        d["bin_label"],
+                    "Mean altitude (m)":   f"{d['bin_mean_alt']:.0f}",
                     "Trajectories in bin": d["n_trajs"],
                 })
             st.dataframe(
